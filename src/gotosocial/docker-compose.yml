@@ -1,0 +1,267 @@
+# ============================================================
+# GoToSocial 0.22.6 for TOS 7 (#1119)
+# - Upstream: https://codeberg.org/superseriousbusiness/gotosocial
+#   (AGPL-3.0, see upstream-LICENSE.txt).
+# - Image: superseriousbusiness/gotosocial:0.22.6 on Docker Hub
+#   (upstream author's own image).
+#   Measured via the Hub + registry APIs on 2026-12-29: amd64
+#   42,783,534 B
+#   sha256:a6f92886133a99aac4c1e2f56a2b8c1321a3469be2af43b1ff9097582716b4a3,
+#   arm64 40,244,465 B
+#   sha256:cf81349b80822d35168c49bfab1d5ed929261f75ae304ecf7da9c3e16893ffeb;
+#   manifest index sha256:6bf55df3624400b791f33a18eceb4aa6405cefc1f2fdadd1b0092653fdc55aea.
+#   The version tag 0.22.6 is pinned; latest is prohibited.
+#   0.23.0-rc2 is a prerelease and 0.23.0-rc2-arm64v8 is an
+#   arm64-only variant tag; the stable maximum is 0.22.6.
+# - License: AGPL-3.0 per the LICENSE file of the shipped tag
+#   v0.22.6 (34,520 B,
+#   sha256:57c8ff33c9c0cfc3ef00e650a1cc910d7ee479a8bc509f6c9209a7c2a11399d6).
+#   See research section 2.
+# - Single container with embedded SQLite (no Postgres):
+#   the official container guide runs GoToSocial with SQLite
+#   and configures it with GTS_* environment variables only
+#   (no config.yaml mount). The official example compose sets
+#   GTS_DB_TYPE=sqlite and
+#   GTS_DB_ADDRESS=/gotosocial/storage/sqlite.db.
+#   The runtipi compose uses Postgres instead; this package
+#   does NOT follow runtipi. See research section 3.
+# - Data: /gotosocial/storage holds the SQLite database
+#   (sqlite.db + sqlite.db-wal + sqlite.db-shm) and user
+#   uploads; /gotosocial/.cache holds the wazero compilation
+#   cache (ffmpeg/ffprobe, ~100 MiB). Both live under the app
+#   data folder.
+# - Non-root: the image ships USER 1000:1000 upstream
+#   (Dockerfile + image config). There is no V1 risk and no
+#   root_exemption. The wrapper below only decides the storage
+#   directories (D18 probe + live-dir fallback + file-level
+#   import) and creates the first admin account; it then calls
+#   the stock entrypoint with the stock CMD.
+# - Auth (S4): no sign-up in the web UI by design
+#   (accounts-registration-open is false by default). The first
+#   admin account is created automatically at first boot by the
+#   wrapper (the CLI requires the server to have run at least
+#   once, so the wrapper starts the server in the background,
+#   runs `admin account create` + `admin account promote`,
+#   then restarts into the foreground server; the promote
+#   restart requirement is satisfied by that restart). The
+#   password is randomly generated at first boot and saved to
+#   admin-credentials.txt (mode 600) in the storage folder;
+#   no literal secret is in this compose file (F10). OIDC is
+#   not configured (oidc-enabled is false by default). There
+#   are no default credentials.
+# - Host / federation (disclosed limitation): host is
+#   localhost and protocol is http, the documented local
+#   testing mode (the example config says to change host only
+#   for real, public instances, and never after the first run).
+#   Federation is therefore inert: remote instances cannot
+#   reach this instance, and the host cannot be changed later.
+#   Local posting, viewing and following between local
+#   accounts work. This is disclosed in the .lang and Remarks.
+# - External connections (C8, verified true against upstream
+#   tag v0.22.6): no telemetry (tracing/metrics default false)
+#   and no automatic update checks. Federation traffic happens
+#   only when you follow a remote account or view remote
+#   content, which is inert with host=localhost. OIDC and SMTP
+#   are not configured. Plain HTTP by design; trusted LAN only.
+# - Port: the container listens on GTS_PORT (default 8080).
+#   This package sets GTS_PORT=19734 so the URLs GoToSocial
+#   generates use the published port. The landing page's
+#   absolute links therefore read http://localhost:19734/...
+#   (the host is localhost by design, see above).
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable for the live-dir fallback and for
+#   wazero temp files even if a TOS /tmp volume were root-owned
+#   in the review lab.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: superseriousbusiness/gotosocial:0.22.6
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - GTS_HOST=localhost
+      - GTS_PROTOCOL=http
+      - GTS_PORT=19734
+      - GTS_BIND_ADDRESS=0.0.0.0
+      - GTS_DB_TYPE=sqlite
+      - GTS_DB_ADDRESS=/gotosocial/storage/sqlite.db
+      - GTS_STORAGE_LOCAL_BASE_PATH=/gotosocial/storage
+      - GTS_WAZERO_COMPILATION_CACHE=/gotosocial/.cache
+      - GTS_LETSENCRYPT_ENABLED=false
+      - GTS_ACCOUNTS_REGISTRATION_OPEN=false
+      - GTS_OIDC_ENABLED=false
+      - GTS_LOG_LEVEL=info
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/storage:/gotosocial/storage
+      - /Volume1/DockerAppData/__APP_ID__/cache:/gotosocial/.cache
+    ports:
+      - "19734:19734"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1119.md section 4).
+    # Runs as uid 1000. Decides the storage directories, then
+    # creates the first admin account on first boot, then calls
+    # the stock entrypoint with the stock CMD.
+    # The stock entrypoint is /gotosocial/gotosocial server
+    # start (the image ships USER 1000:1000 upstream, so it
+    # needs no root). In this block, $$ is a literal dollar
+    # (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # WRAPPER-BEGIN
+        #!/bin/sh
+        # GoToSocial 0.22.6 inline entrypoint.
+        # Decides the storage directories (D18 probe + live-dir
+        # fallback + file-level import), creates the first admin
+        # account on first boot, then calls the stock entrypoint
+        # with the stock CMD.
+        set -eu
+        # The binary reads web templates from ./web/template/
+        # relative to the working directory (image WorkingDir
+        # is /gotosocial, but do not rely on the runtime to
+        # start there: the chroot harness starts at / and the
+        # first boot panicked on /web/template not found).
+        cd /gotosocial || exit 1
+        export HOME=/tmp
+        export TMPDIR=/tmp
+        export TZ=UTC
+        # Storage probe: the review lab creates appdata
+        # root-owned (D18 pattern), so fall back to a live dir
+        # under /tmp when /gotosocial/storage or
+        # /gotosocial/.cache is not writable. On a normal
+        # install the mounted directories are used.
+        STORAGE_DIR=/gotosocial/storage
+        CACHE_DIR=/gotosocial/.cache
+        if touch /gotosocial/storage/.wprobe 2>/dev/null && touch /gotosocial/.cache/.wprobe 2>/dev/null; then
+          rm -f /gotosocial/storage/.wprobe /gotosocial/.cache/.wprobe
+        else
+          echo "WARNING: /gotosocial/storage or /gotosocial/.cache is not writable, using live dirs /tmp/gotosocial-live/storage and /tmp/gotosocial-live/.cache (data will NOT persist across container recreation)" >&2
+          STORAGE_DIR=/tmp/gotosocial-live/storage
+          CACHE_DIR=/tmp/gotosocial-live/.cache
+          mkdir -p "$$STORAGE_DIR" "$$CACHE_DIR"
+          # Take in readable existing data first, so an
+          # upgrade keeps its posts. cp -a copies the source
+          # dir mode too, so re-add write permission right
+          # after (HabitTrove trap: a 555 source would make
+          # the live dir read-only). The import is gated on
+          # sqlite.db itself being readable: -wal/-shm without
+          # their main DB would be orphaned files, so they are
+          # copied only together with it. The admin marker +
+          # credentials travel with the DB they belong to: they
+          # are copied only when the DB itself was imported, so
+          # the wrapper skips re-creating an admin that already
+          # exists in the imported DB. When the DB is unreadable
+          # (fresh-DB case) they stay behind and the first-boot
+          # sequence creates a new admin for the fresh DB.
+          if [ -r /gotosocial/storage/sqlite.db ]; then
+            for f in sqlite.db sqlite.db-wal sqlite.db-shm .tos-admin-created admin-credentials.txt; do
+              if [ -r "/gotosocial/storage/$$f" ] && [ ! -e "$$STORAGE_DIR/$$f" ]; then
+                cp -a "/gotosocial/storage/$$f" "$$STORAGE_DIR/"
+              fi
+            done
+          fi
+          chmod -R u+w "$$STORAGE_DIR" "$$CACHE_DIR"
+          if [ -f /gotosocial/storage/sqlite.db ] && [ ! -r /gotosocial/storage/sqlite.db ]; then
+            echo "WARNING: /gotosocial/storage/sqlite.db exists but is not readable, starting with a fresh database" >&2
+          fi
+        fi
+        export GTS_DB_ADDRESS="$$STORAGE_DIR/sqlite.db"
+        export GTS_STORAGE_LOCAL_BASE_PATH="$$STORAGE_DIR"
+        export GTS_WAZERO_COMPILATION_CACHE="$$CACHE_DIR"
+        # First admin account: the upstream CLI requires the
+        # server to have run at least once (it initialises the
+        # instance account in the database), and promoting to
+        # admin requires a server restart afterwards. So on
+        # first boot, start the server in the background, wait
+        # for it to listen, create + promote the admin, then
+        # stop the background server and exec the foreground
+        # one (that restart satisfies the promote requirement).
+        # Created accounts are already confirmed, so no
+        # `confirm` step and no SMTP setup are needed.
+        if [ ! -f "$$STORAGE_DIR/.tos-admin-created" ]; then
+          /gotosocial/gotosocial server start > /tmp/gotosocial-firstboot.log 2>&1 &
+          SERVER_PID=$$!
+          # "listening on" is NOT enough: the server logs it BEFORE
+          # the DB migrations finish (measured 2026-12-29:
+          # listening at +0s, migrations done ~+2s, instance
+          # account after). The admin CLI run at +1s raced the
+          # migrations and panicked (duplicate-column /
+          # no-such-column errors), killing the wrapper and
+          # leaving the background server alive as a stale
+          # server. Wait for the migration-done line too.
+          LISTENED=0
+          MIGRATED=0
+          i=0
+          while [ "$$i" -lt 240 ]; do
+            if grep -q "listening on" /tmp/gotosocial-firstboot.log 2>/dev/null; then
+              LISTENED=1
+            fi
+            if grep -q "MIGRATED DATABASE TO" /tmp/gotosocial-firstboot.log 2>/dev/null || grep -q "no new migrations to run" /tmp/gotosocial-firstboot.log 2>/dev/null; then
+              MIGRATED=1
+            fi
+            if [ "$$LISTENED" -eq 1 ] && [ "$$MIGRATED" -eq 1 ]; then
+              break
+            fi
+            if ! kill -0 "$$SERVER_PID" 2>/dev/null; then
+              echo "ERROR: GoToSocial exited during first boot; see /tmp/gotosocial-firstboot.log" >&2
+              cat /tmp/gotosocial-firstboot.log >&2 || true
+              exit 1
+            fi
+            sleep 1
+            i=$$((i + 1))
+          done
+          if [ "$$LISTENED" -ne 1 ] || [ "$$MIGRATED" -ne 1 ]; then
+            echo "ERROR: GoToSocial did not finish starting within 240s during first boot (listened=$$LISTENED migrated=$$MIGRATED)" >&2
+            kill "$$SERVER_PID" 2>/dev/null || true
+            exit 1
+          fi
+          # The credentials file is written ONLY when this run
+          # actually created the account. If a previous run was
+          # interrupted after creating the admin (VM replacement,
+          # harness kill), re-creating fails with "already in
+          # use": keep the existing file (its password matches
+          # the existing admin) and continue to promote. If no
+          # file exists at all, the admin is unusable, so fail
+          # loudly instead of touching the marker.
+          ADMIN_PW=$$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
+          if /gotosocial/gotosocial admin account create --username admin --email admin@localhost --password "$$ADMIN_PW"; then
+            printf 'username: admin\npassword: %s\nLog in at /settings with this account. Keep this file private.\n' "$$ADMIN_PW" > "$$STORAGE_DIR/admin-credentials.txt"
+            chmod 600 "$$STORAGE_DIR/admin-credentials.txt"
+          elif [ -f "$$STORAGE_DIR/admin-credentials.txt" ]; then
+            echo "NOTE: admin account already exists; keeping the existing admin-credentials.txt" >&2
+          else
+            echo "ERROR: admin account create failed and no admin-credentials.txt exists; the admin would be unusable" >&2
+            kill "$$SERVER_PID" 2>/dev/null || true
+            exit 1
+          fi
+          /gotosocial/gotosocial admin account promote --username admin
+          touch "$$STORAGE_DIR/.tos-admin-created"
+          kill "$$SERVER_PID" 2>/dev/null || true
+          wait "$$SERVER_PID" 2>/dev/null || true
+        fi
+        # Start the server (stock entrypoint + stock CMD).
+        exec /gotosocial/gotosocial server start
+        # WRAPPER-END
+    # Healthcheck: the image ships no HEALTHCHECK and no curl,
+    # so probe the landing page with busybox wget (Alpine 3.24
+    # base; the boot check confirms wget exists in the image).
+    # Provisional: the boot check confirms the exact probe
+    # string answers 200 while up and non-zero while down.
+    # The start period covers the first-boot wazero compile
+    # (ffmpeg/ffprobe) plus the DB migration.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:19734/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+x-app-meta:
+  web:
+    port: 19734
+    protocol: http
